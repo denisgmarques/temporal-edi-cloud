@@ -1,0 +1,14 @@
+{
+  "orderNumber": "PO261204120000A1B2C3",
+  "ackType": "AC",
+  "lines": [
+    {
+      "sku": "WIDGET-1",
+      "orderedQuantity": 10,
+      "statusCode": "IQ",
+      "acknowledgedQuantity": 6
+    }
+  ],
+  "sourceKey": "to-retailer/i-0123456789abcdef0/PO261204120000A1B2C3-855.x12",
+  "contentSha256": "d4e5fd022a1855319193a48d3b7127aa04e9aa8d816ec687c00852433ea432d0"
+}

@@ -1,0 +1,10 @@
+{
+  "id": "PO261204120000A1B2C3-supplier-awaiting_decision",
+  "time": "2026-12-04T12:01:00Z",
+  "source": "supplier",
+  "type": "awaiting_decision",
+  "message": "Reservation held, waiting for a decision",
+  "orderNumber": "PO261204120000A1B2C3",
+  "key": "to-supplier/i-0123456789abcdef0/PO261204120000A1B2C3-850.x12",
+  "quantity": 10
+}

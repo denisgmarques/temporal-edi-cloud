@@ -1,0 +1,4 @@
+{
+  "Event": "s3:TestEvent",
+  "Bucket": "temporal-edi-cloud-example"
+}

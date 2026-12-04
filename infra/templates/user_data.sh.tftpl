@@ -1,0 +1,158 @@
+#!/bin/bash
+# First boot of the lab instance (Amazon Linux 2023). Rendered by Terraform with
+# templatefile(). It holds no credential: AWS calls use the instance role.
+
+# --- 1. Termination first -----------------------------------------------------
+# Before anything that can fail: the instance ends 4 hours after boot. Shutting
+# down terminates it (instance_initiated_shutdown_behavior = "terminate"). There
+# is deliberately no "set -e" yet, so that a failure of one safeguard still lets
+# the other one be installed.
+boot_epoch=$(($(date +%s) - $(cut -d. -f1 /proc/uptime)))
+deadline="$(date -u -d "@$((boot_epoch + 4 * 3600))" '+%Y-%m-%d %H:%M:%S UTC')"
+
+cat >/etc/systemd/system/lab-terminate.service <<'UNIT'
+[Unit]
+Description=Terminate the lab instance
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/shutdown -P now
+UNIT
+
+# An absolute date survives a reboot; Persistent catches up on a missed deadline.
+cat >/etc/systemd/system/lab-terminate.timer <<UNIT
+[Unit]
+Description=Deadline of the lab instance, 4 hours after the first boot
+
+[Timer]
+OnCalendar=$deadline
+Persistent=true
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now lab-terminate.timer
+shutdown -P +240
+
+# --- settings from Terraform --------------------------------------------------
+set -euo pipefail
+
+region='${aws_region}'
+bucket='${bucket}'
+dlq_url='${dlq_url}'
+bundle_key='${bundle_key}'
+bundle_sha256='${bundle_sha256}'
+
+compose_version=v2.40.3
+compose_sha256=dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372
+
+lab_dir=/opt/lab
+boot_log=/var/log/lab-boot.log
+exec >>"$boot_log" 2>&1
+
+# --- boot status --------------------------------------------------------------
+# `make up` waits for deploy/status/<instanceId>.json; a failure adds the log.
+read_instance_id() {
+  local token
+  token="$(curl -fsS --retry 5 -X PUT http://169.254.169.254/latest/api/token \
+    -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')" || return 1
+  curl -fsS --retry 5 -H "X-aws-ec2-metadata-token: $token" \
+    http://169.254.169.254/latest/meta-data/instance-id
+}
+
+upload_status() {
+  local status="$1" id
+  id="$(read_instance_id)" || return 1
+  if [ "$status" = failed ]; then
+    aws s3 cp "$boot_log" "s3://$bucket/deploy/status/$id.log" --region "$region"
+  fi
+  printf '{"status":"%s","instanceId":"%s","time":"%s"}\n' "$status" "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" |
+    aws s3 cp - "s3://$bucket/deploy/status/$id.json" --region "$region" --content-type application/json
+}
+
+on_exit() {
+  local code=$?
+  if [ "$code" -ne 0 ]; then
+    set +e
+    if [ -f "$lab_dir/.env" ]; then
+      (cd "$lab_dir" && docker compose ps -a && docker compose logs --tail 50)
+    fi
+    upload_status failed
+  fi
+}
+trap on_exit EXIT
+
+# retry COMMAND...: for steps that depend on the network or on the new IAM role.
+retry() {
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    "$@" && return 0
+    echo "attempt $attempt failed: $1"
+    sleep 10
+  done
+  return 1
+}
+
+# --- 2. Swap ------------------------------------------------------------------
+dd if=/dev/zero of=/swapfile bs=1M count=2048
+chmod 600 /swapfile
+mkswap /swapfile
+swapon /swapfile
+echo '/swapfile none swap sw 0 0' >>/etc/fstab
+
+# --- 3. Docker and the Compose plugin -----------------------------------------
+retry dnf install -y docker
+systemctl enable --now docker
+
+plugin_dir=/usr/libexec/docker/cli-plugins
+mkdir -p "$plugin_dir"
+retry curl -fsSL -o /tmp/docker-compose \
+  "https://github.com/docker/compose/releases/download/$compose_version/docker-compose-linux-x86_64"
+echo "$compose_sha256  /tmp/docker-compose" | sha256sum -c -
+install -m 755 /tmp/docker-compose "$plugin_dir/docker-compose"
+
+# --- 4. Application bundle ----------------------------------------------------
+mkdir -p "$lab_dir"
+retry aws s3 cp "s3://$bucket/$bundle_key" /tmp/bundle.tar.gz --region "$region"
+echo "$bundle_sha256  /tmp/bundle.tar.gz" | sha256sum -c -
+tar -xzf /tmp/bundle.tar.gz -C "$lab_dir"
+
+# --- 5. Settings and services -------------------------------------------------
+instance_id="$(read_instance_id)"
+
+cat >"$lab_dir/.env" <<ENV
+AWS_REGION=$region
+LAB_BUCKET=$bucket
+LAB_INSTANCE_ID=$instance_id
+LAB_DLQ_URL=$dlq_url
+RETAILER_RESPONSE_DEADLINE_SECONDS=${retailer_response_deadline_seconds}
+RETAILER_REMINDER_AFTER_SECONDS=${retailer_reminder_after_seconds}
+SUPPLIER_DECISION_DEADLINE_SECONDS=${supplier_decision_deadline_seconds}
+PANEL_REFRESH_SECONDS=${panel_refresh_seconds}
+TEMPORAL_UI_URL=http://localhost:8233
+ENV
+
+cd "$lab_dir"
+retry docker compose pull --quiet
+docker compose up -d
+
+# --- 6. Health and status -----------------------------------------------------
+# The panel state reads S3, so an answer also proves that the instance role works.
+healthy() {
+  [ "$(docker compose ps --services --status running | wc -l)" -eq 4 ] &&
+    curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:8080/api/state
+}
+
+for attempt in $(seq 1 60); do
+  if healthy; then
+    retry upload_status ready
+    echo "the lab is ready"
+    exit 0
+  fi
+  sleep 5
+done
+echo "the services did not become healthy in time"
+exit 1

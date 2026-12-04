@@ -1,0 +1,87 @@
+# The four services of the lab on the single EC2 instance. This file travels in
+# dist/bundle.tar.gz; the paths are relative to the directory it is unpacked in.
+# Nothing is built here: public runtime images run the mounted artifacts.
+#
+# Variables come from the .env file written at boot. No credential is configured:
+# the AWS SDKs use the instance role.
+
+name: temporal-edi-cloud
+
+x-app-environment: &app-environment
+  AWS_REGION: ${AWS_REGION:?}
+  LAB_BUCKET: ${LAB_BUCKET:?}
+  LAB_INSTANCE_ID: ${LAB_INSTANCE_ID:?}
+  TEMPORAL_ADDRESS: temporal:7233
+
+# The memory limits leave room for the system on a 2 GiB instance.
+services:
+  temporal:
+    image: temporalio/temporal:1.10.1
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--db-filename", "/data/temporal.db"]
+    # The image runs as a normal user, which cannot write to a fresh volume.
+    user: "0:0"
+    volumes:
+      - temporal-data:/data
+    ports:
+      # Reachable from the router Lambda only: see the instance security group.
+      - "7233:7233"
+      # Web UI, loopback only: reached through SSM port forwarding.
+      - "127.0.0.1:8233:8233"
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "127.0.0.1:7233"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    mem_limit: 640m
+    restart: unless-stopped
+
+  retailer:
+    image: alpine:3.23
+    command: ["/app/retailer"]
+    volumes:
+      - ./bin/retailer:/app/retailer:ro
+    environment:
+      <<: *app-environment
+      RETAILER_RESPONSE_DEADLINE_SECONDS: ${RETAILER_RESPONSE_DEADLINE_SECONDS:-600}
+      RETAILER_REMINDER_AFTER_SECONDS: ${RETAILER_REMINDER_AFTER_SECONDS:-300}
+    depends_on:
+      temporal:
+        condition: service_healthy
+    mem_limit: 128m
+    restart: unless-stopped
+
+  supplier:
+    image: eclipse-temurin:25-jre-noble
+    command: ["java", "-Xms64m", "-Xmx256m", "-jar", "/app/supplier.jar"]
+    volumes:
+      - ./supplier.jar:/app/supplier.jar:ro
+    environment:
+      <<: *app-environment
+      SUPPLIER_DECISION_DEADLINE_SECONDS: ${SUPPLIER_DECISION_DEADLINE_SECONDS:-480}
+    depends_on:
+      temporal:
+        condition: service_healthy
+    mem_limit: 512m
+    restart: unless-stopped
+
+  panel:
+    image: alpine:3.23
+    command: ["/app/panel"]
+    volumes:
+      - ./bin/panel:/app/panel:ro
+    environment:
+      <<: *app-environment
+      LAB_DLQ_URL: ${LAB_DLQ_URL:?}
+      PANEL_REFRESH_SECONDS: ${PANEL_REFRESH_SECONDS:-3}
+      TEMPORAL_UI_URL: ${TEMPORAL_UI_URL:-http://localhost:8233}
+    ports:
+      # Loopback only: reached through SSM port forwarding.
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      temporal:
+        condition: service_healthy
+    mem_limit: 128m
+    restart: unless-stopped
+
+volumes:
+  temporal-data:

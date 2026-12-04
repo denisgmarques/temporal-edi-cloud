@@ -4,9 +4,289 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Temporal EDI Cloud Lab</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0 auto; max-width: 70rem; padding: 1rem; color: #1a1a1a; }
+    header { display: flex; flex-wrap: wrap; gap: 1rem; align-items: baseline; justify-content: space-between; }
+    .sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr)); gap: 1rem; }
+    section { border: 1px solid #bbb; border-radius: 6px; padding: 0 1rem 1rem; margin-bottom: 1rem; }
+    .card { border-top: 1px solid #ddd; padding: .5rem 0; }
+    .card p { margin: .25rem 0; }
+    .number, pre, td.key { font-family: ui-monospace, monospace; }
+    .alert { border: 3px double #a40000; background: #fff0f0; color: #700000; font-weight: bold; padding: .5rem; margin: .5rem 0; }
+    .message { min-height: 1.2em; color: #700000; }
+    input { width: 8rem; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { text-align: left; padding: .25rem .5rem; border-top: 1px solid #ddd; vertical-align: top; }
+    pre { background: #f4f4f4; padding: .75rem; white-space: pre-wrap; word-break: break-all; }
+    [hidden] { display: none; }
+  </style>
 </head>
 <body>
-  <h1>Temporal EDI Cloud Lab</h1>
-  <p>Panel skeleton.</p>
+  <header>
+    <h1>Temporal EDI Cloud Lab</h1>
+    <a id="webui-link" href="http://localhost:8233" target="_blank" rel="noopener">Open the Temporal Web UI</a>
+  </header>
+  <p id="status" class="message" role="status"></p>
+  <div id="alerts" aria-live="polite"></div>
+
+  <div class="sides">
+    <section id="retailer">
+      <h2>Retailer</h2>
+      <form id="order-form">
+        <label>SKU <input id="sku" value="WIDGET-1" required></label>
+        <label>Quantity <input id="quantity" type="number" step="1" value="5" required></label>
+        <button id="send-850" type="submit">Send 850</button>
+      </form>
+      <p><small>Known SKUs: WIDGET-1 (stock 100), GADGET-2 (stock 10), BLOCKED-9 (reservation refused),
+        FLAKY-7 (technical errors, then success).</small></p>
+      <p id="order-message" class="message" role="status"></p>
+      <div id="retailer-orders"></div>
+    </section>
+
+    <section id="supplier">
+      <h2>Supplier</h2>
+      <p><small>Orders show up here when their 850 reaches the supplier. Decisions are possible while
+        a reservation is held.</small></p>
+      <div id="supplier-orders"></div>
+    </section>
+  </div>
+
+  <section>
+    <h2>EDI files</h2>
+    <button id="send-broken" type="button">Send broken file</button>
+    <p id="file-message" class="message" role="status"></p>
+    <table>
+      <thead><tr><th>Type</th><th>Key</th><th>Dead letter</th><th>Actions</th></tr></thead>
+      <tbody id="files"></tbody>
+    </table>
+    <div id="viewer" hidden>
+      <h3 id="viewer-title"></h3>
+      <pre id="viewer-content"></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>Timeline</h2>
+    <table>
+      <thead><tr><th>Time</th><th>Source</th><th>Event</th><th>Order</th><th>Message</th></tr></thead>
+      <tbody id="timeline"></tbody>
+    </table>
+  </section>
+
+  <script>
+    "use strict";
+
+    const byId = (id) => document.getElementById(id);
+
+    // All data reaches the page through textContent, never as markup.
+    function element(tag, text, className) {
+      const node = document.createElement(tag);
+      if (text !== undefined) node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    }
+
+    function button(label, onClick) {
+      const node = element("button", label);
+      node.type = "button";
+      node.addEventListener("click", onClick);
+      return node;
+    }
+
+    async function request(url, body) {
+      const options = body === undefined ? {} : {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      };
+      const response = await fetch(url, options);
+      if (!response.ok) {
+        const failure = await response.json().catch(() => ({}));
+        throw new Error(failure.error || "request failed with status " + response.status);
+      }
+      return response;
+    }
+
+    // act runs a user action, reports its result and refreshes the page.
+    async function act(control, message, action) {
+      control.disabled = true;
+      message.textContent = "";
+      try {
+        message.textContent = await action();
+      } catch (error) {
+        message.textContent = "Error: " + error.message;
+      }
+      control.disabled = false;
+      await load();
+    }
+
+    // keyed creates one node per item and only updates it afterwards, so that a
+    // refresh does not erase what the user is typing.
+    function keyed(container, create) {
+      const nodes = new Map();
+      return (items, keyOf) => {
+        for (const item of items) {
+          const key = keyOf(item);
+          let node = nodes.get(key);
+          if (!node) {
+            node = create(item);
+            nodes.set(key, node);
+            container.prepend(node.root); // newest first
+          }
+          node.update(item);
+        }
+      };
+    }
+
+    const retailerOrders = keyed(byId("retailer-orders"), (order) => {
+      const root = element("div", undefined, "card");
+      const summary = element("p");
+      const status = element("p");
+      root.append(element("p", order.orderNumber, "number"), summary, status);
+      return {
+        root,
+        update(current) {
+          summary.textContent = current.summary || "";
+          status.textContent = current.retailerStatus || "";
+        },
+      };
+    });
+
+    const supplierOrders = keyed(byId("supplier-orders"), (order) => {
+      const root = element("div", undefined, "card");
+      const status = element("p");
+      const controls = element("div");
+      const quantity = element("input");
+      quantity.type = "number";
+      quantity.step = "1";
+      quantity.min = "1";
+      quantity.setAttribute("aria-label", "Accepted quantity for order " + order.orderNumber);
+      const message = element("p", "", "message");
+      let ordered = 0;
+
+      const decide = (control, decision) => act(control, message, async () => {
+        const body = { decision };
+        if (decision === "ACCEPT_WITH_CHANGES") {
+          const accepted = Number(quantity.value);
+          if (!Number.isInteger(accepted) || accepted <= 0 || accepted >= ordered) {
+            throw new Error("the accepted quantity must be greater than 0 and less than " + ordered);
+          }
+          body.quantity = accepted;
+        }
+        await request("/api/orders/" + encodeURIComponent(order.orderNumber) + "/decision", body);
+        return "Decision sent.";
+      });
+
+      const accept = button("Accept", () => decide(accept, "ACCEPT"));
+      const change = button("Accept with changes", () => decide(change, "ACCEPT_WITH_CHANGES"));
+      const reject = button("Reject", () => decide(reject, "REJECT"));
+      controls.append(accept, " ", quantity, " ", change, " ", reject);
+      root.append(element("p", order.orderNumber, "number"), status, controls, message);
+
+      return {
+        root,
+        update(current) {
+          ordered = current.orderedQuantity;
+          status.textContent = (current.summary ? current.summary + ". " : "") + (current.supplierStatus || "");
+          controls.hidden = !current.awaitingDecision;
+          quantity.max = String(ordered - 1);
+          // An order of quantity 1 has no smaller quantity to accept.
+          const unchangeable = ordered <= 1;
+          quantity.disabled = unchangeable;
+          change.disabled = unchangeable;
+        },
+      };
+    });
+
+    const files = keyed(byId("files"), (file) => {
+      const root = element("tr");
+      const dead = element("td");
+      const view = button("View", () => act(view, byId("file-message"), async () => {
+        const response = await request("/api/files?key=" + encodeURIComponent(file.key));
+        byId("viewer-title").textContent = file.key;
+        byId("viewer-content").textContent = await response.text();
+        byId("viewer").hidden = false;
+        return "";
+      }));
+      const resend = button("Resend same file", () => act(resend, byId("file-message"), async () => {
+        await request("/api/files/resend", { key: file.key });
+        return "Sent again: " + file.key;
+      }));
+      const actions = element("td");
+      actions.append(view, " ", resend);
+      root.append(element("td", file.type), element("td", file.key, "key"), dead, actions);
+      return {
+        root,
+        update(current) {
+          dead.textContent = current.deadLettered ? "DEAD-LETTERED" : "";
+        },
+      };
+    });
+
+    function renderAlerts(orders) {
+      byId("alerts").replaceChildren(...orders.filter((order) => order.reminder).map((order) =>
+        element("div", "REMINDER: order " + order.orderNumber + ": " + order.reminder.replace(/^REMINDER:\s*/, ""), "alert")));
+    }
+
+    function renderTimeline(events) {
+      byId("timeline").replaceChildren(...events.map((event) => {
+        const row = element("tr");
+        row.append(
+          element("td", new Date(event.time).toLocaleTimeString()),
+          element("td", event.source),
+          element("td", event.type),
+          element("td", event.orderNumber || "", "number"),
+          element("td", event.key ? event.message + " (" + event.key + ")" : event.message));
+        return row;
+      }));
+    }
+
+    function render(state) {
+      byId("webui-link").href = state.config.temporalUiUrl;
+      renderAlerts(state.orders);
+      const numberOf = (order) => order.orderNumber;
+      retailerOrders(state.orders.filter((order) => order.retailerStatus), numberOf);
+      supplierOrders(state.orders.filter((order) => order.supplierStatus), numberOf);
+      const dead = new Set(state.deadLetters.map((letter) => letter.key));
+      files(state.files.map((file) => ({ ...file, deadLettered: dead.has(file.key) })), (file) => file.key);
+      renderTimeline(state.events);
+    }
+
+    let refreshSeconds = 3;
+
+    async function load() {
+      try {
+        const state = await (await request("/api/state")).json();
+        refreshSeconds = state.config.refreshSeconds;
+        render(state);
+        byId("status").textContent = "";
+      } catch (error) {
+        byId("status").textContent = "Refresh failed: " + error.message;
+      }
+    }
+
+    async function refreshForever() {
+      await load();
+      setTimeout(refreshForever, refreshSeconds * 1000);
+    }
+
+    byId("order-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      act(byId("send-850"), byId("order-message"), async () => {
+        const response = await request("/api/orders", {
+          sku: byId("sku").value.trim(),
+          quantity: Number(byId("quantity").value),
+        });
+        return "Order requested: " + (await response.json()).orderNumber;
+      });
+    });
+
+    byId("send-broken").addEventListener("click", () => act(byId("send-broken"), byId("file-message"), async () => {
+      const response = await request("/api/broken", {});
+      return "Broken file sent: " + (await response.json()).key;
+    }));
+
+    refreshForever();
+  </script>
 </body>
 </html>

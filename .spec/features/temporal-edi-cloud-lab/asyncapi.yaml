@@ -1,0 +1,258 @@
+asyncapi: 3.0.0
+info:
+  title: temporal-edi-cloud lab messaging contracts
+  version: 1.0.0
+  description: >
+    Asynchronous interfaces from SPEC v1.2, CT-01 to CT-04. Temporal workflow starts
+    and signals use JSON payloads in the default namespace. EDI documents are X12
+    004010. Requirement traceability is given in x-requirements.
+
+channels:
+  retailerWorkflowStart:
+    address: temporal/retailer/RetailerWorkflow
+    description: Panel starts one workflow per order. Workflow id retailer-po-{orderNumber}.
+    messages:
+      retailerStart:
+        $ref: '#/components/messages/RetailerStart'
+    x-requirements: [RF-02, UI-02, UI-09, CT-01]
+  supplierWorkflowStart:
+    address: temporal/supplier/SupplierWorkflow
+    description: >
+      Router Lambda (Go) starts the Java workflow. Workflow id supplier-po-{orderNumber},
+      duplicate ids rejected, memo key contentSha256.
+    messages:
+      supplierStart:
+        $ref: '#/components/messages/SupplierStart'
+    x-requirements: [RF-11, RF-13, CT-01]
+  retailerAckSignal:
+    address: temporal/signal/retailer-po-{orderNumber}/ack855
+    parameters:
+      orderNumber:
+        description: Purchase order number.
+    messages:
+      ack855:
+        $ref: '#/components/messages/Ack855Signal'
+    x-requirements: [RF-03, RF-04, RF-12, CT-01]
+  supplierDecisionSignal:
+    address: temporal/signal/supplier-po-{orderNumber}/decision
+    parameters:
+      orderNumber:
+        description: Purchase order number.
+    messages:
+      decision:
+        $ref: '#/components/messages/SupplierDecision'
+    x-requirements: [RF-08, RF-09, UI-03, CT-01]
+  retailerWorkflowResult:
+    address: temporal/result/retailer-po-{orderNumber}
+    parameters:
+      orderNumber:
+        description: Purchase order number.
+    messages:
+      retailerResult:
+        $ref: '#/components/messages/RetailerResult'
+    x-requirements: [RF-04, RF-06, RF-13, CT-04]
+  purchaseOrderFiles:
+    address: s3/to-supplier/{instanceId}/{fileName}
+    parameters:
+      instanceId:
+        description: EC2 instance id that wrote the file.
+      fileName:
+        description: "{orderNumber}-850.x12, or broken-{utc}-{random}.x12 for the broken file."
+    messages:
+      x12PurchaseOrder:
+        $ref: '#/components/messages/X12PurchaseOrder'
+      brokenFile:
+        $ref: '#/components/messages/BrokenFile'
+    x-requirements: [RF-02, UI-04, UI-05, CT-02, CT-03]
+  acknowledgmentFiles:
+    address: s3/to-retailer/{instanceId}/{fileName}
+    parameters:
+      instanceId:
+        description: EC2 instance id that wrote the file.
+      fileName:
+        description: "{orderNumber}-855.x12"
+    messages:
+      x12Acknowledgment:
+        $ref: '#/components/messages/X12Acknowledgment'
+    x-requirements: [RF-09, RF-31, UI-05, CT-02, CT-03]
+  inboundQueue:
+    address: temporal-edi-cloud-inbound
+    description: Visibility timeout 30 s, redrive after 5 receives, consumed by the router with partial batch response.
+    messages:
+      objectCreated:
+        $ref: '#/components/messages/S3ObjectCreated'
+      s3TestEvent:
+        $ref: '#/components/messages/S3TestEvent'
+    x-requirements: [RF-11, RF-12, RF-13, RF-14, CT-03]
+  deadLetterQueue:
+    address: temporal-edi-cloud-dlq
+    description: Holds the unchanged notification of unusable messages. The panel peeks and never deletes.
+    messages:
+      deadLettered:
+        $ref: '#/components/messages/S3ObjectCreated'
+    x-requirements: [RF-14, UI-04, CT-03]
+
+operations:
+  panelStartsOrder:
+    action: send
+    channel: { $ref: '#/channels/retailerWorkflowStart' }
+  routerStartsSupplier:
+    action: send
+    channel: { $ref: '#/channels/supplierWorkflowStart' }
+  routerSignalsRetailer:
+    action: send
+    channel: { $ref: '#/channels/retailerAckSignal' }
+  panelSignalsDecision:
+    action: send
+    channel: { $ref: '#/channels/supplierDecisionSignal' }
+  retailerCompletes:
+    action: send
+    channel: { $ref: '#/channels/retailerWorkflowResult' }
+  retailerWrites850:
+    action: send
+    channel: { $ref: '#/channels/purchaseOrderFiles' }
+  supplierWrites855:
+    action: send
+    channel: { $ref: '#/channels/acknowledgmentFiles' }
+  routerConsumesNotifications:
+    action: receive
+    channel: { $ref: '#/channels/inboundQueue' }
+  panelPeeksDeadLetters:
+    action: receive
+    channel: { $ref: '#/channels/deadLetterQueue' }
+
+components:
+  schemas:
+    OrderNumber:
+      type: string
+      pattern: '^[A-Z0-9]{1,22}$'
+    Sku:
+      type: string
+      minLength: 1
+      pattern: '^[^*~>]+$'
+    Sha256:
+      type: string
+      pattern: '^[a-f0-9]{64}$'
+  messages:
+    RetailerStart:
+      contentType: application/json
+      payload:
+        type: object
+        additionalProperties: false
+        required: [orderNumber, sku, quantity]
+        properties:
+          orderNumber: { $ref: '#/components/schemas/OrderNumber' }
+          sku: { $ref: '#/components/schemas/Sku' }
+          quantity: { type: integer, description: Any integer; invalid values are rejected by the supplier (RF-31). }
+    SupplierStart:
+      contentType: application/json
+      payload:
+        type: object
+        additionalProperties: false
+        required: [orderNumber, sku, quantity, sourceKey]
+        properties:
+          orderNumber: { $ref: '#/components/schemas/OrderNumber' }
+          sku: { $ref: '#/components/schemas/Sku' }
+          quantity: { type: integer }
+          sourceKey: { type: string, description: S3 key of the 850. }
+    Ack855Signal:
+      contentType: application/json
+      payload:
+        type: object
+        additionalProperties: false
+        required: [orderNumber, ackType, lines, sourceKey, contentSha256]
+        properties:
+          orderNumber: { $ref: '#/components/schemas/OrderNumber' }
+          ackType: { type: string, description: "BAK02 as read. Known AD, AC, RD, RJ; unknown values lead to needs review." }
+          lines:
+            type: array
+            minItems: 1
+            items:
+              type: object
+              additionalProperties: false
+              required: [sku, orderedQuantity, statusCode, acknowledgedQuantity]
+              properties:
+                sku: { $ref: '#/components/schemas/Sku' }
+                orderedQuantity: { type: integer }
+                statusCode: { type: string, description: "ACK01 as read. Known IA, IQ, IR." }
+                acknowledgedQuantity: { type: integer }
+          sourceKey: { type: string }
+          contentSha256: { $ref: '#/components/schemas/Sha256' }
+    SupplierDecision:
+      contentType: application/json
+      payload:
+        type: object
+        additionalProperties: false
+        required: [decision]
+        properties:
+          decision: { type: string, enum: [ACCEPT, ACCEPT_WITH_CHANGES, REJECT] }
+          quantity:
+            type: integer
+            minimum: 1
+            description: Required only for ACCEPT_WITH_CHANGES; strictly less than the ordered quantity.
+    RetailerResult:
+      contentType: application/json
+      payload:
+        type: object
+        additionalProperties: false
+        required: [orderNumber, outcome]
+        properties:
+          orderNumber: { $ref: '#/components/schemas/OrderNumber' }
+          outcome: { type: string, enum: [confirmed, rejected, needs review, cancelled without response] }
+          ackSha256: { $ref: '#/components/schemas/Sha256' }
+    X12PurchaseOrder:
+      contentType: application/edi-x12
+      payload:
+        type: string
+        description: "ISA/GS(PO)/ST 850, BEG with order number, one PO1 with quantity and SKU, CTT, SE, GE, IEA."
+        pattern: '^ISA\*'
+    X12Acknowledgment:
+      contentType: application/edi-x12
+      payload:
+        type: string
+        description: "ISA/GS(PR)/ST 855, BAK*00*{AD|AC|RD} with order number, PO1, ACK*{IA|IQ|IR} with quantity, CTT, SE, GE, IEA."
+        pattern: '^ISA\*'
+    BrokenFile:
+      contentType: text/plain
+      payload:
+        type: string
+        description: Syntactically invalid content; must end in the dead-letter queue.
+    S3ObjectCreated:
+      contentType: application/json
+      description: SQS message body produced by S3. AWS sends further fields that consumers ignore.
+      payload:
+        type: object
+        required: [Records]
+        properties:
+          Records:
+            type: array
+            minItems: 1
+            items:
+              type: object
+              required: [eventSource, eventName, s3]
+              properties:
+                eventSource: { type: string, const: 'aws:s3' }
+                eventName: { type: string, pattern: '^ObjectCreated:' }
+                s3:
+                  type: object
+                  required: [bucket, object]
+                  properties:
+                    bucket:
+                      type: object
+                      required: [name]
+                      properties:
+                        name: { type: string }
+                    object:
+                      type: object
+                      required: [key]
+                      properties:
+                        key: { type: string, description: URL encoded object key. }
+    S3TestEvent:
+      contentType: application/json
+      description: Sent once by S3 when the notification is configured; consumed and ignored.
+      payload:
+        type: object
+        required: [Event, Bucket]
+        properties:
+          Event: { type: string, const: 's3:TestEvent' }
+          Bucket: { type: string }

@@ -1,0 +1,16 @@
+# Terraform state, variables and working data (may contain account details)
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+crash.log
+.terraform/
+
+# Local caches, harness data and build output
+.cache/
+.phases/
+dist/
+target/
+
+# Local environment files
+.env

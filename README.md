@@ -1,11 +1,30 @@
 # Temporal EDI Cloud Lab
 
+**English** | [Português](README.pt-BR.md)
+
 A didactic, cloud-only lab that exchanges X12 850 (purchase order) and 855
 (purchase order acknowledgment) documents between a Go retailer and a Java
 supplier, orchestrated by [Temporal](https://temporal.io) on AWS.
 
 It creates real AWS resources that can cost money. Read [How to run](#how-to-run),
 [Costs](#costs) and [Cleanup](#cleanup) before the first `make up`.
+
+![The panel next to the Temporal Web UI](images/im1.png)
+
+*The panel (left) with orders that ended as `confirmed`, `rejected` and
+`needs review`, next to the event history of one retailer workflow (right). The
+"Refresh failed" line shows that the page had lost its connection when the
+picture was taken.*
+
+## What you can learn here
+
+- **Temporal** workflows, activities, signals and timers, in Go and in Java, with
+  a [comparison for Camunda developers](#temporal-for-a-camunda-developer).
+- **X12 EDI**: what an 850 and an 855 look like, written and parsed by hand.
+- **AWS event plumbing**: S3 notifications, SQS, a dead-letter queue and a Lambda
+  inside a VPC.
+- **Careful cloud labs**: a least-privilege IAM user, Terraform, an instance that
+  terminates itself and a check for leftovers.
 
 ## Architecture
 
@@ -62,6 +81,40 @@ There is no database. Every component writes its timeline entries as JSON object
 under `events/<instanceId>/`, and the panel builds its page from them. The X12
 documents are a small 004010 subset with exactly one order line.
 
+### Files travel through S3, notifications through SQS
+
+The EDI file never enters the queue. S3 sends a small JSON notification with the
+bucket and the key, and the Lambda downloads the file from S3:
+
+```json
+{"Records": [{"eventName": "ObjectCreated:Put",
+  "s3": {"bucket": {"name": "..."},
+         "object": {"key": "to-supplier/<instanceId>/<po>-850.x12"}}}]}
+```
+
+The supplier does not run in the Lambda. Its process waits minutes for a person
+and keeps state, so it is a Temporal workflow whose worker runs on the instance.
+The Lambda is only a Temporal client: it starts one workflow and signals the
+other.
+
+### Workflows decide, activities act
+
+A workflow never touches S3. It asks Temporal to run an activity and receives the
+result:
+
+```go
+// apps/retailer/workflow.go
+workflow.ExecuteActivity(ctx, activities.Write850, purchaseOrder).Get(ctx, &key)
+```
+
+The activity builds the X12 text and writes the object. Temporal may replay the
+workflow code from its history, so that code must be deterministic. An activity
+may run more than once, so the same input always gives the same key and bytes.
+
+Workers poll a task queue; the Temporal server never calls them. Retailer and
+supplier share one server only to keep the lab small and cheap, with a task queue
+each.
+
 ### Temporal for a Camunda developer
 
 | Temporal | Closest Camunda idea |
@@ -98,6 +151,64 @@ instance uses an IAM role, so no access key is stored on it.
 | `infra` | Terraform configuration |
 | `scripts` | Scripts behind the `make` targets, IAM scripts and policies |
 | `testdata` | Sample documents shared by the Go and Java tests |
+
+## Follow one order
+
+Send 5 `WIDGET-1` and follow it through the code:
+
+| Step | What happens | Code |
+|------|--------------|------|
+| 1 | The panel starts the retailer workflow | `apps/panel/server.go`, `createOrder` |
+| 2 | An activity writes the 850 to S3 | `apps/retailer/workflow.go`, `activities.go` |
+| 3 | The Lambda reads the notification and the file | `apps/lambda/router.go`, `Handle` |
+| 4 | It starts the Java workflow by its type name | `apps/lambda/main.go`, `StartSupplier` |
+| 5 | The supplier validates, reserves and waits | `SupplierWorkflowImpl.java` |
+| 6 | Your decision arrives as a signal | `apps/panel/main.go`, `SignalDecision` |
+| 7 | The supplier writes the 855 to S3 | `X12Writer855.java` |
+| 8 | The Lambda signals the retailer workflow | `apps/lambda/router.go`, `routeAcknowledgment` |
+| 9 | The retailer classifies the answer and ends | `internal/x12/classify.go` |
+
+### The documents
+
+The panel lists every file, lets you view it and send it again:
+
+![EDI files in the panel and the input of the retailer workflow](images/im2.png)
+
+An 850 as the retailer writes it:
+
+```text
+ISA*00*          *00*          *ZZ*RETAILER       *ZZ*SUPPLIER       *261204*2149*U*00401*536467960*0*T*>~
+GS*PO*RETAILER*SUPPLIER*20261204*2149*536467960*X*004010~
+ST*850*0001~
+BEG*00*NE*PO2612042149204E6FA0**20261204~
+PO1*1*5*EA***VP*WIDGET-1~
+CTT*1~
+SE*5*0001~
+GE*1*536467960~
+IEA*1*536467960~
+```
+
+`*` separates elements and `~` ends a segment. `ISA`/`IEA` is the interchange
+envelope, `GS`/`GE` the functional group and `ST`/`SE` the document. Whoever
+writes a document also writes its envelope: Go for the 850, Java for the 855.
+
+### The timeline
+
+Every component records what it did. This is where the reason of an automatic
+rejection appears, for example `unknown SKU WIDGET-2`:
+
+![Timeline in the panel and an activity in the Temporal Web UI](images/im3.png)
+
+### Reading the Go code with Java eyes
+
+| Go | Closest Java idea |
+|----|-------------------|
+| `func (r *Router) Handle(...)` | A method of `Router`; `r` is an explicit `this` |
+| `value, err := call()` | A returned error instead of a thrown exception |
+| `%w` and `errors.Is` | Exception cause and a `catch` by type |
+| Interface satisfied implicitly | `implements` without writing it |
+| `defer cancel()` | `finally` |
+| Capitalized or lower-case name | Public or package-private |
 
 ## How to run
 
@@ -296,6 +407,20 @@ A scanner cannot recognize credit data, so also **check manually** that no file
 and no commit holds information about your AWS credits, such as balances, billing
 screenshots or promotional codes. `git log --all -p` shows everything that a push
 would publish.
+
+## Troubleshooting
+
+| Symptom | Cause and remedy |
+|---------|------------------|
+| `InvalidClientTokenId` in `iam-create.sh` | The administrator access key is wrong or inactive. Nothing was created |
+| `localhost:8233` shows other workflows | A local Temporal already uses the port. Stop it and run `make panel` again |
+| An order is `rejected` and you did not reject it | Read the Timeline: unknown SKU (names are case sensitive), refused reservation or expired decision deadline |
+| The Lambda console shows no source code | The function is a compiled Go binary. Read `apps/lambda` |
+| `AccessDenied` during `make up` or `make destroy` | The lab user cannot change its own permissions. Fix the policy in `scripts/iam/`, publish a new policy version as administrator, wait a minute and run again |
+| `make destroy` waits on a security group or subnet | AWS is still releasing the network interfaces of the Lambda. Let it run |
+
+There is no rollback: after a failed apply or destroy, Terraform keeps what
+remains in its state, and running the command again continues from there.
 
 ## Costs
 

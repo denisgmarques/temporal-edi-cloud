@@ -485,3 +485,7 @@ remove them. Clean up in this order.
    has succeeded, because Terraform then no longer knows what it created. After a
    clean `make check` you may delete it. It is ignored by git and can hold account
    details, so never publish it.
+
+## License
+
+[MIT](LICENSE)

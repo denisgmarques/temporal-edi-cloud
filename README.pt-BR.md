@@ -491,3 +491,7 @@ Limpe nesta ordem.
    `make destroy` ter sucesso, senão o Terraform deixa de saber o que criou. Depois
    de um `make check` limpo, pode apagar. O git o ignora e ele pode conter dados da
    conta, então nunca o publique.
+
+## Licença
+
+[MIT](LICENSE)

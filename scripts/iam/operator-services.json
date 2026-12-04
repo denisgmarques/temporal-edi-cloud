@@ -99,7 +99,6 @@
       "Sid": "EventSourceMappingReadAndTags",
       "Effect": "Allow",
       "Action": [
-        "lambda:GetEventSourceMapping",
         "lambda:ListTags",
         "lambda:TagResource",
         "lambda:UntagResource"
@@ -138,6 +137,7 @@
         "sqs:ListQueues",
         "lambda:ListFunctions",
         "lambda:ListEventSourceMappings",
+        "lambda:GetEventSourceMapping",
         "logs:DescribeLogGroups"
       ],
       "Resource": "*",
